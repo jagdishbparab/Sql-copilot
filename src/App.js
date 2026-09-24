@@ -1,7 +1,7 @@
 import React, { useState, useEffect, useMemo, useRef } from 'react';
 import axios from 'axios';
 import {
-  LineChart, Line, BarChart, Bar, PieChart, Pie, Cell,
+  LineChart, Line, ComposedChart, BarChart, Bar, PieChart, Pie, Cell,
   XAxis, YAxis, CartesianGrid, Tooltip, Legend, ResponsiveContainer,
   LabelList
 } from 'recharts';
@@ -42,6 +42,25 @@ const AGING_BACKLOG_COLORS = { 'Pending Due': '#0891b2', 'Future Due': '#22c55e'
 // back to CHART_COLORS by index, so the chart doesn't break if that set
 // ever changes.
 const MATERIAL_TYPE_COLORS = { FG: '#2563eb', RM: '#eab308', WIP: '#db2777' };
+
+// Sub-pixel segments in a stacked bar (e.g. a material type worth a few
+// hundred thousand against a chart scaled in the hundreds of millions)
+// render at less than 1px tall and vanish entirely, even though the data is
+// real and the tooltip shows it correctly. This shape override enforces a
+// visible minimum height for any non-zero segment, anchoring its BOTTOM
+// edge (so it still sits correctly on top of the segment below it) and
+// only pushing its TOP edge up -- which can cause a small visual overlap
+// with the segment directly above it for genuinely tiny values, a
+// deliberate trade-off of "visible but slightly overlapping" over
+// "invisible but pixel-accurate".
+const MIN_STACK_SEGMENT_PX = 5;
+const renderMinHeightSegment = (props) => {
+  const { x, y, width, height, fill } = props;
+  if (height > 0 && height < MIN_STACK_SEGMENT_PX) {
+    return <rect x={x} y={y - (MIN_STACK_SEGMENT_PX - height)} width={width} height={MIN_STACK_SEGMENT_PX} fill={fill} stroke="#fff" strokeWidth={1} />;
+  }
+  return <rect x={x} y={y} width={width} height={height} fill={fill} stroke="#fff" strokeWidth={1} />;
+};
 // The backend's GROUP BY doesn't guarantee bucket order, so the bars can come
 // back in any sequence (confirmed: Backlog was rendering as "16-30, 31-60,
 // Not Yet Due, 0-15, 60+"). A left-to-right severity gradient only reads
@@ -102,6 +121,25 @@ const pivotByType = (rows, types) => {
     value: types.reduce((sum, t) => sum + (row[t] || 0), 0),
   }));
   return sortMonthly(list);
+};
+// AGING / TOP-N: like pivotByType above, but keeps a caller-supplied row
+// order (aging severity buckets, or the backend's Top-N rank order) instead
+// of re-sorting chronologically -- pivotByType is monthly-only (its output
+// always runs through sortMonthly).
+const pivotByLabelOrder = (rows, types, orderedLabels) => {
+  const map = {};
+  (rows || []).forEach((r) => {
+    if (!map[r.label]) {
+      map[r.label] = { label: r.label };
+      types.forEach((t) => { map[r.label][t] = 0; });
+    }
+    map[r.label][r.type] = Number(r.value) || 0;
+  });
+  const labels = orderedLabels || Object.keys(map);
+  return labels.filter((l) => map[l]).map((label) => ({
+    ...map[label],
+    value: types.reduce((sum, t) => sum + (map[label][t] || 0), 0),
+  }));
 };
 
 // Quarter <-> month mapping for the date dropdown. Labels from the backend
@@ -201,6 +239,14 @@ const filterBacklogMonthly = (data, dateFilter) => {
     return zeroFillLabels(data, trimTrailingZeros(data, rollingTwelveMonthLabels()));
   }
   if (dateFilter.type === 'all') return data;
+  if (dateFilter.type === 'pastDue') {
+    const now = new Date();
+    const currentMonthStart = new Date(now.getFullYear(), now.getMonth(), 1);
+    return (data || []).filter((d) => {
+      const [m, y] = d.label.split(' ');
+      return new Date(Number(y), MONTH_ORDER[m], 1) < currentMonthStart;
+    });
+  }
    if (dateFilter.type === 'year') {
     const now = new Date();
     const selectedYear = Number(dateFilter.year);
@@ -262,7 +308,21 @@ const CategoryLegend = ({ items }) => (
 // change was meant to close, and with no second full past year of backlog
 // data to make it meaningfully different from "Next 12 Months" + next year,
 // it wasn't adding anything real.
-function DateFilterDropdown({ value, onChange, availableMonths, availableYears, rollingOption, allowEmptyYears, showAllYearsOption = true }) {
+// Shared with the individual chart cards below (via ChartCardWrapper's
+// dateLabel prop) so every chart can show which date scope it's currently
+// reflecting, using the exact same wording as the dropdown button itself --
+// factored out once here instead of two separate places that could drift
+// out of sync with each other.
+const dateFilterLabel = (value) => (
+  value.type === 'rolling' ? 'Next 12 Months'
+  : value.type === 'pastDue' ? 'Past Due'
+  : value.type === 'all' ? 'All Years'
+  : value.type === 'year' ? String(value.year)
+  : value.type === 'quarter' ? `${value.quarter} ${value.year}`
+  : `${value.month} ${value.year}`
+);
+
+function DateFilterDropdown({ value, onChange, availableMonths, availableYears, rollingOption, pastDueOption, allowEmptyYears, showAllYearsOption = true }) {
   const [open, setOpen] = useState(false);
   const [expandedYear, setExpandedYear] = useState(null);
   const [expandedQuarter, setExpandedQuarter] = useState(null);
@@ -280,11 +340,7 @@ function DateFilterDropdown({ value, onChange, availableMonths, availableYears, 
     return () => document.removeEventListener('mousedown', onClickOutside);
   }, []);
 
-  const label = value.type === 'rolling' ? 'Next 12 Months'
-    : value.type === 'all' ? 'All Years'
-    : value.type === 'year' ? String(value.year)
-    : value.type === 'quarter' ? `${value.quarter} ${value.year}`
-    : `${value.month} ${value.year}`;
+  const label = dateFilterLabel(value);
 
   const yearHasData = (y) => allowEmptyYears || (!!availableMonths[y] && availableMonths[y].size > 0);
   const quarterHasData = (y, q) => !!availableMonths[y] && QUARTER_MONTHS[q].some((m) => availableMonths[y].has(m));
@@ -307,6 +363,11 @@ function DateFilterDropdown({ value, onChange, availableMonths, availableYears, 
           {rollingOption && (
             <div style={{ ...styles.dateDropdownRow, fontWeight: value.type === 'rolling' ? 700 : 500 }} onClick={() => select({ type: 'rolling' })}>
               Next 12 Months
+            </div>
+          )}
+          {pastDueOption && (
+            <div style={{ ...styles.dateDropdownRow, fontWeight: value.type === 'pastDue' ? 700 : 500, color: value.type === 'pastDue' ? '#b91c1c' : undefined }} onClick={() => select({ type: 'pastDue' })}>
+              Past Due
             </div>
           )}
           {showAllYearsOption && (
@@ -390,31 +451,57 @@ function DateFilterDropdown({ value, onChange, availableMonths, availableYears, 
 // Reusable Top/Worst toggle + count selector, rendered in a chart's header
 // via ChartCardWrapper's headerExtra slot. Direction flips the SQL's sort
 // order (best-performing vs worst-performing); count is capped at 20 both
-// here and defensively again on the backend.
+// here and defensively again on the backend. maxSafeLimit (from the
+// backend's topLimitMeta) further trims the option list so High and Low
+// can never overlap for a small distinct pool -- see safe-N guard.
 const TOP_LIMIT_OPTIONS = [3, 5, 10, 15, 20];
-const TopWorstControls = ({ direction, onDirectionChange, limit, onLimitChange }) => (
-  <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
-    <button
-      type="button"
-      onClick={() => onDirectionChange('top')}
-      style={{ ...styles.topToggleBtn, backgroundColor: direction === 'top' ? '#fff7ed' : '#ffffff', color: direction === 'top' ? '#ea580c' : '#9a9a9a', borderColor: direction === 'top' ? '#fdba74' : '#fed7aa' }}
-      title="Show highest values"
-    >
-      High
-    </button>
-    <button
-      type="button"
-      onClick={() => onDirectionChange('worst')}
-      style={{ ...styles.topToggleBtn, backgroundColor: direction === 'worst' ? '#fee2e2' : '#ffffff', color: direction === 'worst' ? '#b91c1c' : '#9a9a9a', borderColor: direction === 'worst' ? '#fca5a5' : '#fed7aa' }}
-      title="Show lowest values"
-    >
-      Low
-    </button>
-    <select value={limit} onChange={(e) => onLimitChange(Number(e.target.value))} style={styles.topLimitSelect} title="How many to show">
-      {TOP_LIMIT_OPTIONS.map((n) => <option key={n} value={n}>{n}</option>)}
-    </select>
-  </div>
-);
+const TopWorstControls = ({ direction, onDirectionChange, limit, onLimitChange, maxSafeLimit, poolSize }) => {
+  const options = maxSafeLimit
+    ? TOP_LIMIT_OPTIONS.filter((n) => n <= maxSafeLimit)
+    : TOP_LIMIT_OPTIONS;
+  // Edge case: pool so small even the smallest preset (3) exceeds
+  // maxSafeLimit -- offer the real safe number itself (e.g. 1) instead of
+  // silently falling back to the smallest preset, which would show "3" in
+  // the dropdown while the actual applied limit is 1 (a real mismatch: the
+  // browser can't select an option that isn't in the list, so it displays
+  // the first one instead, even though React's state is correctly 1).
+  const safeOptions = options.length > 0 ? options : [maxSafeLimit || TOP_LIMIT_OPTIONS[0]];
+  const isLimited = maxSafeLimit && maxSafeLimit < 20 && poolSize;
+
+  return (
+    <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
+      <button
+        type="button"
+        onClick={() => onDirectionChange('top')}
+        style={{ ...styles.topToggleBtn, backgroundColor: direction === 'top' ? '#fff7ed' : '#ffffff', color: direction === 'top' ? '#ea580c' : '#9a9a9a', borderColor: direction === 'top' ? '#fdba74' : '#fed7aa' }}
+        title="Show highest values"
+      >
+        High
+      </button>
+      <button
+        type="button"
+        onClick={() => onDirectionChange('worst')}
+        style={{ ...styles.topToggleBtn, backgroundColor: direction === 'worst' ? '#fee2e2' : '#ffffff', color: direction === 'worst' ? '#b91c1c' : '#9a9a9a', borderColor: direction === 'worst' ? '#fca5a5' : '#fed7aa' }}
+        title="Show lowest values"
+      >
+        Low
+      </button>
+      <select
+        value={limit}
+        onChange={(e) => onLimitChange(Number(e.target.value))}
+        style={styles.topLimitSelect}
+        title={isLimited ? `Limited to ${maxSafeLimit} -- only ${poolSize} total` : "How many to show"}
+      >
+        {safeOptions.map((n) => <option key={n} value={n}>{n}</option>)}
+      </select>
+      {isLimited && (
+        <span style={{ fontSize: '0.7rem', color: '#9a9a9a' }} title={`Only ${poolSize} total -- higher counts would make High and Low overlap`}>
+          Limited to {maxSafeLimit}
+        </span>
+      )}
+    </div>
+  );
+};
 
 // Sum of whatever's actually drawn in a donut right now -- e.g. for a "Top 5"
 // pie this is the total of just those 5 slices, not some broader grand total,
@@ -428,18 +515,46 @@ const sumPieValues = (data) => (data || []).reduce((sum, d) => sum + (Number(d.v
 // set, recomputed from the actual data passed in -- so widths stay correct
 // as the Top-N count or Top/Worst toggle changes what's shown, not pinned to
 // a stale or hardcoded max.
-const RankedBarList = ({ data }) => {
+
+const RankedBarList = ({ data, types }) => {
   const items = data || [];
+  const safeTypes = Array.isArray(types) ? types : [];
   const maxValue = items.reduce((max, d) => Math.max(max, Number(d.value) || 0), 0);
   return (
     <div style={styles.rankedListContainer}>
+      {safeTypes.length > 0 && (
+        <CategoryLegend items={safeTypes.map((t) => ({ label: t, color: MATERIAL_TYPE_COLORS[t] || '#9ca3af' }))} />
+      )}
       {items.map((item, index) => {
-        const pct = maxValue > 0 ? (Number(item.value) || 0) / maxValue * 100 : 0;
+        const total = Number(item.value) || 0;
+        const totalPct = maxValue > 0 ? total / maxValue * 100 : 0;
         return (
           <div key={item.label} style={styles.rankedRow}>
             <span style={styles.rankedLabel} title={item.label}>{index + 1}. {item.label}</span>
             <div style={styles.rankedBarTrack}>
-              <div style={{ ...styles.rankedBarFill, width: `${pct}%`, backgroundColor: RANKED_BAR_COLORS[index % RANKED_BAR_COLORS.length] }} />
+              {safeTypes.length > 0 ? (
+                <div style={{ display: 'flex', width: `${totalPct}%`, height: '100%' }}>
+                  {safeTypes.map((t) => {
+                    const segValue = Number(item[t]) || 0;
+                    const segPct = total > 0 ? segValue / total * 100 : 0;
+                    return (
+                      <div
+                        key={t}
+                        title={`${t}: ${formatYAxis(item[t])}`}
+                        style={{
+                          height: '100%',
+                          width: `${segPct}%`,
+                          minWidth: segValue > 0 ? '4px' : 0,
+                          backgroundColor: MATERIAL_TYPE_COLORS[t] || '#9ca3af',
+                          borderRight: segValue > 0 ? '1px solid rgba(255,255,255,0.7)' : 'none',
+                        }}
+                      />
+                    );
+                  })}
+                </div>
+              ) : (
+                <div style={{ ...styles.rankedBarFill, width: `${totalPct}%`, backgroundColor: RANKED_BAR_COLORS[index % RANKED_BAR_COLORS.length] }} />
+              )}
             </div>
             <span style={styles.rankedValue}>{formatYAxis(item.value)}</span>
           </div>
@@ -449,13 +564,20 @@ const RankedBarList = ({ data }) => {
   );
 };
 
-const ChartCardWrapper = ({ title, data, children, headerExtra, categoryLabel = 'Category', fullWidth, stackedColumns }) => {
+const ChartCardWrapper = ({ title, data, children, headerExtra, categoryLabel = 'Category', fullWidth, stackedColumns, dateLabel, othersRow }) => {
   const [isTableView, setIsTableView] = useState(false);
+  // TABLE VIEW ONLY: optional "Others" row (sum of everything outside the
+  // Top-N) is appended after the ranked rows, so the Total row below it
+  // becomes the grand total. The chart itself never sees this row.
+  const tableData = othersRow ? [...(data || []), othersRow] : data;
 
   return (
     <div style={fullWidth ? { ...styles.chartCard, gridColumn: '1 / -1' } : styles.chartCard}>
       <div style={styles.chartHeader}>
-        <h3 style={styles.chartTitle}>{title}</h3>
+        <div>
+          <h3 style={styles.chartTitle}>{title}</h3>
+          {dateLabel && <div style={styles.chartDateBadge}>{dateLabel}</div>}
+        </div>
         <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
           {headerExtra}
           <button 
@@ -488,7 +610,7 @@ const ChartCardWrapper = ({ title, data, children, headerExtra, categoryLabel = 
                   </tr>
                 </thead>
                 <tbody>
-                  {data && data.map((row, idx) => (
+                  {tableData && tableData.map((row, idx) => (
                     <tr key={idx} style={{ borderBottom: '1px solid #fed7aa' }}>
                       <td style={styles.td}>{row.label}</td>
                       {stackedColumns.map((col) => (
@@ -498,14 +620,14 @@ const ChartCardWrapper = ({ title, data, children, headerExtra, categoryLabel = 
                     </tr>
                   ))}
                 </tbody>
-                {data && data.length > 0 && (
+                {tableData && tableData.length > 0 && (
                   <tfoot>
                     <tr style={styles.tableTotalRow}>
                       <td style={styles.tableTotalCell}>Total</td>
                       {stackedColumns.map((col) => (
-                        <td key={col} style={styles.tableTotalCell}>${data.reduce((sum, row) => sum + (Number(row[col]) || 0), 0).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</td>
+                        <td key={col} style={styles.tableTotalCell}>${tableData.reduce((sum, row) => sum + (Number(row[col]) || 0), 0).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</td>
                       ))}
-                      <td style={styles.tableTotalCell}>${data.reduce((sum, row) => sum + (Number(row.value) || 0), 0).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</td>
+                      <td style={styles.tableTotalCell}>${tableData.reduce((sum, row) => sum + (Number(row.value) || 0), 0).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</td>
                     </tr>
                   </tfoot>
                 )}
@@ -519,18 +641,18 @@ const ChartCardWrapper = ({ title, data, children, headerExtra, categoryLabel = 
                   </tr>
                 </thead>
                 <tbody>
-                  {data && data.map((row, idx) => (
+                  {tableData && tableData.map((row, idx) => (
                     <tr key={idx} style={{ borderBottom: '1px solid #fed7aa' }}>
                       <td style={styles.td}>{row.label}</td>
                       <td style={styles.td}>{typeof row.value === 'number' ? `$${row.value.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}` : row.value}</td>
                     </tr>
                   ))}
                 </tbody>
-                {data && data.length > 0 && (
+                {tableData && tableData.length > 0 && (
                   <tfoot>
                     <tr style={styles.tableTotalRow}>
                       <td style={styles.tableTotalCell}>Total</td>
-                      <td style={styles.tableTotalCell}>${data.reduce((sum, row) => sum + (Number(row.value) || 0), 0).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</td>
+                      <td style={styles.tableTotalCell}>${tableData.reduce((sum, row) => sum + (Number(row.value) || 0), 0).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</td>
                     </tr>
                   </tfoot>
                 )}
@@ -608,13 +730,27 @@ function InventoryDashboard() {
           return; // don't fetch data with the stale combo -- effect re-runs with the corrected filters
         }
 
-        const dataRes = await axios.get('http://localhost:8080/api/dashboard/inventory', { params: { ...filters, topDirection, topLimit }, signal: controller.signal });
+                const dataRes = await axios.get('http://localhost:8080/api/dashboard/inventory', {
+   params: {
+     ...filters, topDirection, topLimit,
+     dateType: dateFilter.type, dateYear: dateFilter.year, dateQuarter: dateFilter.quarter, dateMonth: dateFilter.month,
+   },
+   signal: controller.signal,
+ });
         setData({ ...dataRes.data, monthlyValuation: sortMonthly(dataRes.data.monthlyValuation || []) });
       } catch (error) { if (!axios.isCancel(error)) console.error('Error fetching inventory dashboard:', error); }
     };
     run();
     return () => controller.abort();
-  }, [filters.region, filters.plantCountry, filters.plant, filters.materialType, filters.materialName, topDirection, topLimit]);
+  }, [filters.region, filters.plantCountry, filters.plant, filters.materialType, filters.materialName, topDirection, topLimit, dateFilter]);
+  // Auto-correct topLimit if a filter change shrank the pool below the
+  // currently selected count (e.g. switching to a region with fewer plants).
+  useEffect(() => {
+    const meta = data?.topLimitMeta?.[0];
+    if (meta?.maxSafeLimit && topLimit > meta.maxSafeLimit) {
+      setTopLimit(meta.maxSafeLimit);
+    }
+  }, [data?.topLimitMeta]);
 
    const availableMonths = useMemo(() => monthsByYear(data.monthlyValuation), [data.monthlyValuation]);
   const availableYears = useMemo(() => Object.keys(availableMonths).sort((a, b) => b - a), [availableMonths]);
@@ -624,7 +760,21 @@ function InventoryDashboard() {
     (data.monthlyByMaterialType || []).forEach((r) => set.add(r.type));
     return Array.from(set).sort();
   }, [data.monthlyByMaterialType]);
-    const monthlyValuationByType = useMemo(() => filterMonthlyByDate(pivotByType(data.monthlyByMaterialType, materialTypes), dateFilter), [data.monthlyByMaterialType, materialTypes, dateFilter]);
+  const agingByType = useMemo(() => pivotByLabelOrder(data.agingInventory, materialTypes, AGING_INVENTORY_ORDER), [data.agingInventory, materialTypes]);
+   const topMoneyStacked = useMemo(
+  () => pivotByLabelOrder(data.topMoneyByType, materialTypes, (data.topMoney || []).map((d) => d.label)),
+  [data.topMoneyByType, data.topMoney, materialTypes]
+);
+  const topMoneyOthersRow = useMemo(() => {
+    const rows = data.topMoneyOthersByType || [];
+    if (rows.length === 0) return null;
+    const row = { label: 'Others' };
+    materialTypes.forEach((t) => { row[t] = 0; });
+    rows.forEach((r) => { row[r.type] = Number(r.value) || 0; });
+    row.value = materialTypes.reduce((sum, t) => sum + (row[t] || 0), 0);
+    return row;
+  }, [data.topMoneyOthersByType, materialTypes]);
+  const monthlyValuationByType = useMemo(() => filterMonthlyByDate(pivotByType(data.monthlyByMaterialType, materialTypes), dateFilter), [data.monthlyByMaterialType, materialTypes, dateFilter]);
   const handleFilterChange = (e) => {
     const { name, value } = e.target;
     setFilters(prev => {
@@ -644,6 +794,7 @@ function InventoryDashboard() {
 
     const handleResetFilters = () => {
     setFilters({ region: 'All', plantCountry: 'All', plant: 'All', materialType: 'All', materialName: 'All' });
+    setDateFilter({ type: 'year', year: currentYearStr() });
   };
 
    const totalUsd = data.kpis?.[0]?.total_usd || 0;
@@ -656,14 +807,42 @@ function InventoryDashboard() {
   // top-of-stack-first so the line order visually matches the bar's color
   // order top to bottom. Attached to only the topmost bar (the last type in
   // materialTypes), so it renders once per month, not once per segment.
-  const renderTopValuesLabel = (props) => {
+    const renderTopValuesLabel = (props) => {
     const { x, y, width, index } = props;
     const row = monthlyValuationByType[index];
     if (!row || materialTypes.length === 0) return null;
     return (
       <>
+        <text x={x + width / 2} y={y - 6 - materialTypes.length * 12} textAnchor="middle" fill="#1e293b" fontSize="11" fontWeight="800">
+          {`Total: ${formatYAxis(row.value)}`}
+        </text>
         {materialTypes.slice().reverse().map((t, i) => (
           <text key={t} x={x + width / 2} y={y - 6 - i * 12} textAnchor="middle" fill={MATERIAL_TYPE_COLORS[t] || '#9a3412'} fontSize="10" fontWeight="700">
+            {`${t}: ${formatYAxis(row[t])}`}
+          </text>
+        ))}
+      </>
+    );
+  };
+
+  // Aging's equivalent of renderTopValuesLabel above, but hosted on the
+  // invisible total Line instead of a Bar segment (see the ComposedChart
+  // below) -- a Line always plots a point for every bucket regardless of
+  // whether any one material type is exactly 0 for it, which a Bar-attached
+  // label would silently skip. Props here come from a Line point, not a Bar
+  // rect, so there's no `width` to center within -- x is already the
+  // point's own x-position.
+  const renderAgingTopValuesLabel = (props) => {
+    const { x, y, index } = props;
+    const row = agingByType[index];
+    if (!row || materialTypes.length === 0) return null;
+    return (
+      <>
+        <text x={x} y={y - 6 - materialTypes.length * 12} textAnchor="middle" fill="#1e293b" fontSize="11" fontWeight="800">
+          {`Total: ${formatYAxis(row.value)}`}
+        </text>
+        {materialTypes.slice().reverse().map((t, i) => (
+          <text key={t} x={x} y={y - 6 - i * 12} textAnchor="middle" fill={MATERIAL_TYPE_COLORS[t] || '#9a3412'} fontSize="10" fontWeight="700">
             {`${t}: ${formatYAxis(row[t])}`}
           </text>
         ))}
@@ -738,93 +917,61 @@ function InventoryDashboard() {
       </div>
 
       <div style={styles.quadrantGrid}>
-        <ChartCardWrapper title="Monthly Inventory Valuation" data={filteredMonthly} categoryLabel="Month">
-          <ResponsiveContainer width="100%" height={360}>
-            <LineChart data={filteredMonthly} margin={{ top: 30, left: 10, bottom: 35, right: 20 }}>
-              <CartesianGrid strokeDasharray="3 3" stroke="#fed7aa" />
-              <XAxis dataKey="label" stroke="#9a3412" angle={-45} textAnchor="end" height={60} tickMargin={5} />
-              <YAxis width={80} tickFormatter={formatYAxis} stroke="#9a3412" />
-              <Tooltip formatter={formatYAxis} />
-              <Legend verticalAlign="top" height={35} />
-              <Line type="monotone" dataKey="value" stroke="#2563eb" strokeWidth={3} name="Total USD">
-                  <LabelList dataKey="value" position="top" formatter={formatYAxis} fill="#9a3412" fontSize={13} fontWeight="bold" />
-              </Line>
-            </LineChart>
-          </ResponsiveContainer>
-        </ChartCardWrapper>
+         <ChartCardWrapper title="Monthly Valuation by Material Type" data={monthlyValuationByType} categoryLabel="Month" fullWidth={true} stackedColumns={materialTypes} dateLabel={dateFilterLabel(dateFilter)}>
+    <ResponsiveContainer width="100%" height={360}>
+     <ComposedChart data={monthlyValuationByType} margin={{ top: 130, left: 10, bottom: 35, right: 20 }}>
+        <CartesianGrid strokeDasharray="3 3" stroke="#fed7aa" />
+        <XAxis dataKey="label" stroke="#9a3412" angle={-45} textAnchor="end" height={60} tickMargin={5} />
+        <YAxis width={80} tickFormatter={formatYAxis} stroke="#9a3412" domain={[0, (dataMax) => Math.ceil(dataMax * 1.08)]} />
+        <Tooltip formatter={formatYAxis} />
+        <Legend verticalAlign="top" align="center" height={20} wrapperStyle={{ top: 0, paddingBottom: 0 }} />
+        {materialTypes.map((type, index) => (
+          <Bar key={type} dataKey={type} stackId="materialType" name={type} fill={MATERIAL_TYPE_COLORS[type] || CHART_COLORS[index % CHART_COLORS.length]} shape={renderMinHeightSegment}>
+            {index === materialTypes.length - 1 && <LabelList content={renderTopValuesLabel} />}
+          </Bar>
+        ))}
+        <Line type="monotone" dataKey="value" stroke="#1e293b" strokeWidth={3} name="Grand Total" dot={{ r: 3 }} legendType="none" />
+      </ComposedChart>
+    </ResponsiveContainer>
+  </ChartCardWrapper>
+       
+ <ChartCardWrapper title="Aging Inventory Breakdown" data={agingByType} categoryLabel="Aging Bucket" stackedColumns={materialTypes} dateLabel={dateFilterLabel(dateFilter)}>
+    <ResponsiveContainer width="100%" height={360}>
+     <ComposedChart data={agingByType} margin={{ top: 80, left: 10, bottom: 20, right: 20 }}>
+        <CartesianGrid strokeDasharray="3 3" stroke="#fed7aa" />
+        <XAxis dataKey="label" stroke="#9a3412" />
+        <YAxis width={80} tickFormatter={formatYAxis} stroke="#9a3412" domain={[0, (dataMax) => Math.ceil(dataMax * 1.3)]} />
+        <Tooltip formatter={formatYAxis} />
+        <Legend
+          content={() => (
+         <CategoryLegend items={materialTypes.map((t, i) => ({ label: t, color: MATERIAL_TYPE_COLORS[t] || CHART_COLORS[i % CHART_COLORS.length] }))} />
+          )}
+        />
 
-        <ChartCardWrapper title="Aging Inventory Breakdown" data={sortByFixedOrder(data.agingInventory, AGING_INVENTORY_ORDER)} categoryLabel="Aging Bucket">
-          <ResponsiveContainer width="100%" height={360}>
-            <BarChart data={sortByFixedOrder(data.agingInventory, AGING_INVENTORY_ORDER)} margin={{ top: 30, left: 10, bottom: 20, right: 20 }}>
-              <CartesianGrid strokeDasharray="3 3" stroke="#fed7aa" />
-              <XAxis dataKey="label" stroke="#9a3412" />
-              <YAxis width={80} tickFormatter={formatYAxis} stroke="#9a3412" />
-              <Tooltip formatter={formatYAxis} />
-              <Legend
-                content={() => (
-                  <CategoryLegend items={sortByFixedOrder(data.agingInventory, AGING_INVENTORY_ORDER).map((e) => ({ label: e.label, color: AGING_INVENTORY_COLORS[e.label] || '#9ca3af' }))} />
-                )}
-              />
-              <Bar dataKey="value" name="Total USD">
-                  {sortByFixedOrder(data.agingInventory, AGING_INVENTORY_ORDER).map((entry, index) => (
-                  <Cell key={`cell-${index}`} fill={AGING_INVENTORY_COLORS[entry.label] || '#9ca3af'} />
-                  ))}
-                  <LabelList dataKey="value" position="top" formatter={formatYAxis} fill="#9a3412" fontSize={13} fontWeight="bold" />
-              </Bar>
-            </BarChart>
-          </ResponsiveContainer>
-        </ChartCardWrapper>
+     {materialTypes.map((type, index) => (
+       <Bar key={type} dataKey={type} stackId="agingMaterialType" name={type} fill={MATERIAL_TYPE_COLORS[type] || CHART_COLORS[index % CHART_COLORS.length]} shape={renderMinHeightSegment} />
+       ))}
+        <Line type="monotone" dataKey="value" stroke="none" dot={false} activeDot={false} isAnimationActive={false} name="Total" legendType="none">
+          <LabelList content={renderAgingTopValuesLabel} />
+        </Line>
+      </ComposedChart>
+    </ResponsiveContainer>
+  </ChartCardWrapper>
+         <ChartCardWrapper 
+    title={`Top ${topLimit} ${filters.plant === 'All' ? 'Plants' : 'Materials'} by ${topDirection === 'worst' ? 'Low' : 'High'} Valuation`}
 
-        <ChartCardWrapper 
-          title={`Top ${topLimit} ${filters.plant === 'All' ? 'Plants' : 'Materials'} by ${topDirection === 'worst' ? 'Low' : 'High'} Valuation`}
-          data={data.topMoney}
-          headerExtra={<TopWorstControls direction={topDirection} onDirectionChange={setTopDirection} limit={topLimit} onLimitChange={setTopLimit} />}
-          categoryLabel={filters.plant === 'All' ? 'Plant' : 'Material'}
-        >
-                    <div style={{ textAlign: 'center', fontSize: '0.9rem', color: '#9a3412', fontWeight: '700', marginBottom: '8px' }}>
-            Total: ${formatYAxis(sumPieValues(data.topMoney))}
-          </div>
-          <RankedBarList data={data.topMoney} />
-        </ChartCardWrapper>
-
-        <ChartCardWrapper title="Inventory Value by Material Type" data={data.byMaterialType} categoryLabel="Material Type">
-          <ResponsiveContainer width="100%" height={360}>
-            <BarChart data={data.byMaterialType} margin={{ top: 30, left: 10, bottom: 20, right: 20 }}>
-              <CartesianGrid strokeDasharray="3 3" stroke="#fed7aa" />
-              <XAxis dataKey="label" stroke="#9a3412" />
-              <YAxis width={80} tickFormatter={formatYAxis} stroke="#9a3412" />
-              <Tooltip formatter={formatYAxis} />
-              <Legend
-                content={() => (
-                  <CategoryLegend items={(data.byMaterialType || []).map((e, i) => ({ label: e.label, color: CHART_COLORS[i % CHART_COLORS.length] }))} />
-                )}
-              />
-                            <Bar dataKey="value" name="Total USD">
-                  {data.byMaterialType && data.byMaterialType.map((entry, index) => (
-                  <Cell key={`cell-mattype-${index}`} fill={CHART_COLORS[index % CHART_COLORS.length]} />
-                  ))}
-                  <LabelList dataKey="value" position="top" formatter={formatYAxis} fill="#9a3412" fontSize={13} fontWeight="bold" />
-              </Bar>
-            </BarChart>
-          </ResponsiveContainer>
-        </ChartCardWrapper>
-
-                                <ChartCardWrapper title="Monthly Valuation by Material Type" data={monthlyValuationByType} categoryLabel="Month" fullWidth stackedColumns={materialTypes}>
-          <ResponsiveContainer width="100%" height={360}>
-            <BarChart data={monthlyValuationByType} margin={{ top: 70, left: 10, bottom: 35, right: 20 }}>
-              <CartesianGrid strokeDasharray="3 3" stroke="#fed7aa" />
-              <XAxis dataKey="label" stroke="#9a3412" angle={-45} textAnchor="end" height={60} tickMargin={5} />
-              <YAxis width={80} tickFormatter={formatYAxis} stroke="#9a3412" />
-              <Tooltip formatter={formatYAxis} />
-              <Legend verticalAlign="top" height={35} />
-              {materialTypes.map((type, index) => (
-                <Bar key={type} dataKey={type} stackId="materialType" name={type} fill={MATERIAL_TYPE_COLORS[type] || CHART_COLORS[index % CHART_COLORS.length]}>
-                  {index === materialTypes.length - 1 && <LabelList content={renderTopValuesLabel} />}
-                </Bar>
-              ))}
-            </BarChart>
-          </ResponsiveContainer>
-        </ChartCardWrapper>
+  data={topMoneyStacked}
+   othersRow={topMoneyOthersRow}
+   stackedColumns={materialTypes}
+    headerExtra={<TopWorstControls direction={topDirection} onDirectionChange={setTopDirection} limit={topLimit} onLimitChange={setTopLimit} maxSafeLimit={data?.topLimitMeta?.[0]?.maxSafeLimit} poolSize={data?.topLimitMeta?.[0]?.poolSize} />}
+    categoryLabel={filters.plant === 'All' ? 'Plant' : 'Material'}
+    dateLabel={dateFilterLabel(dateFilter)}
+  >
+    <div style={{ textAlign: 'center', fontSize: '0.9rem', color: '#9a3412', fontWeight: '700', marginBottom: '8px' }}>
+      Total: ${formatYAxis(sumPieValues(data.topMoney))}
+    </div>
+   <RankedBarList data={topMoneyStacked} types={materialTypes} />
+  </ChartCardWrapper>
       </div>
     </div>
   );
@@ -888,13 +1035,36 @@ function BacklogDashboard() {
           return; // don't fetch data with the stale combo -- effect re-runs with the corrected filters
         }
 
-                const dataRes = await axios.get('http://localhost:8080/api/dashboard/backlog', { params: { ...filters, custTopDirection, custTopLimit, plantTopDirection, plantTopLimit }, signal: controller.signal });
+                               const dataRes = await axios.get('http://localhost:8080/api/dashboard/backlog', {
+          params: {
+            ...filters, custTopDirection, custTopLimit, plantTopDirection, plantTopLimit,
+            dateType: dateFilter.type, dateYear: dateFilter.year, dateQuarter: dateFilter.quarter, dateMonth: dateFilter.month,
+          },
+          signal: controller.signal,
+        });
         setData({ ...dataRes.data, monthlyBacklog: sortMonthly(dataRes.data.monthlyBacklog || []) });
       } catch (error) { if (!axios.isCancel(error)) console.error('Error fetching backlog dashboard:', error); }
     };
     run();
     return () => controller.abort();
-   }, [filters.shippingRegion, filters.plant, filters.customer, filters.product, filters.shippingCountry, custTopDirection, custTopLimit, plantTopDirection, plantTopLimit]);
+   }, [filters.shippingRegion, filters.plant, filters.customer, filters.product, filters.shippingCountry, custTopDirection, custTopLimit, plantTopDirection, plantTopLimit, dateFilter]);
+
+  // Two SEPARATE auto-correct effects -- Customers and Plants are
+  // independent pools with independent caps (custMaxSafeLimit vs
+  // plantMaxSafeLimit), so one effect must not drive both.
+  useEffect(() => {
+    const meta = data?.topLimitMeta?.[0];
+    if (meta?.custMaxSafeLimit && custTopLimit > meta.custMaxSafeLimit) {
+      setCustTopLimit(meta.custMaxSafeLimit);
+    }
+  }, [data?.topLimitMeta]);
+
+  useEffect(() => {
+    const meta = data?.topLimitMeta?.[0];
+    if (meta?.plantMaxSafeLimit && plantTopLimit > meta.plantMaxSafeLimit) {
+      setPlantTopLimit(meta.plantMaxSafeLimit);
+    }
+  }, [data?.topLimitMeta]);
 
   const availableMonths = useMemo(() => monthsByYear(data.monthlyBacklog), [data.monthlyBacklog]);
   // The current (in-progress) year is deliberately left OUT of the Year list.
@@ -933,6 +1103,7 @@ function BacklogDashboard() {
   };
   const handleResetFilters = () => {
     setFilters({ shippingRegion: 'All', plant: 'All', customer: 'All', product: 'All', shippingCountry: 'All' });
+    setDateFilter({ type: 'rolling' });
   };
 
   // Replaces Total Open Backlog / Open Orders. pastDue + futureDue reconstructs
@@ -988,7 +1159,7 @@ function BacklogDashboard() {
             </div>
             <div style={styles.filterGroup}>
             <label style={styles.filterLabel}>Date:</label>
-                        <DateFilterDropdown value={dateFilter} onChange={setDateFilter} availableMonths={availableMonths} availableYears={availableYears} rollingOption allowEmptyYears showAllYearsOption={false} />
+                        <DateFilterDropdown value={dateFilter} onChange={setDateFilter} availableMonths={availableMonths} availableYears={availableYears} rollingOption pastDueOption allowEmptyYears showAllYearsOption={false} />
             </div>
         </div>
         <button type="button" onClick={handleResetFilters} style={styles.iconToggleBtn} title="Reset all filters">
@@ -1019,22 +1190,22 @@ function BacklogDashboard() {
       </div>
 
       <div style={styles.quadrantGrid}>
-        <ChartCardWrapper title="Monthly Backlog Valuation" data={filteredMonthly} categoryLabel="Month">
+        <ChartCardWrapper title="Monthly Backlog Valuation" data={filteredMonthly} categoryLabel="Month" dateLabel={dateFilterLabel(dateFilter)}>
           <ResponsiveContainer width="100%" height={360}>
-            <LineChart data={filteredMonthly} margin={{ top: 30, left: 10, bottom: 35, right: 20 }}>
-              <CartesianGrid strokeDasharray="3 3" stroke="#fed7aa" />
-              <XAxis dataKey="label" stroke="#9a3412" angle={-45} textAnchor="end" height={60} tickMargin={5} />
-              <YAxis width={80} tickFormatter={formatYAxis} stroke="#9a3412" />
-              <Tooltip formatter={formatYAxis} />
-              <Legend verticalAlign="top" height={35} />
-              <Line type="monotone" dataKey="value" stroke="#db2777" strokeWidth={3} name="Total USD">
-                  <LabelList dataKey="value" position="top" formatter={formatYAxis} fill="#9a3412" fontSize={13} fontWeight="bold" />
-              </Line>
-            </LineChart>
+            <LineChart data={filteredMonthly} margin={{ top: 60, left: 10, bottom: 35, right: 20 }}>
+  <CartesianGrid strokeDasharray="3 3" stroke="#fed7aa" />
+  <XAxis dataKey="label" stroke="#9a3412" angle={-45} textAnchor="end" height={60} tickMargin={5} />
+  <YAxis width={80} tickFormatter={formatYAxis} stroke="#9a3412" domain={[0, (dataMax) => Math.ceil(dataMax * 1.15)]} />
+  <Tooltip formatter={formatYAxis} />
+  <Legend verticalAlign="top" height={35} />
+  <Line type="monotone" dataKey="value" stroke="#db2777" strokeWidth={3} name="Total USD">
+      <LabelList dataKey="value" position="top" formatter={formatYAxis} fill="#9a3412" fontSize={13} fontWeight="bold" />
+  </Line>
+</LineChart>
           </ResponsiveContainer>
         </ChartCardWrapper>
 
-        <ChartCardWrapper title="Aging Backlog Breakdown" data={sortByFixedOrder(data.agingBacklog, AGING_BACKLOG_ORDER)} categoryLabel="Aging Bucket">
+        <ChartCardWrapper title="Aging Backlog Breakdown" data={sortByFixedOrder(data.agingBacklog, AGING_BACKLOG_ORDER)} categoryLabel="Aging Bucket" dateLabel={dateFilterLabel(dateFilter)}>
           <ResponsiveContainer width="100%" height={360}>
             <BarChart data={sortByFixedOrder(data.agingBacklog, AGING_BACKLOG_ORDER)} margin={{ top: 30, left: 10, bottom: 20, right: 20 }}>
               <CartesianGrid strokeDasharray="3 3" stroke="#fed7aa" />
@@ -1059,8 +1230,10 @@ function BacklogDashboard() {
         <ChartCardWrapper 
           title={`Top ${custTopLimit} ${filters.customer === 'All' ? 'Customers' : 'Products'} by ${custTopDirection === 'worst' ? 'Low' : 'High'} Value`}
           data={data.topCustomers}
-          headerExtra={<TopWorstControls direction={custTopDirection} onDirectionChange={setCustTopDirection} limit={custTopLimit} onLimitChange={setCustTopLimit} />}
+          othersRow={data.topCustomersOthers?.[0] ? { label: 'Others', value: Number(data.topCustomersOthers[0].value) || 0 } : null}
+                    headerExtra={<TopWorstControls direction={custTopDirection} onDirectionChange={setCustTopDirection} limit={custTopLimit} onLimitChange={setCustTopLimit} maxSafeLimit={data?.topLimitMeta?.[0]?.custMaxSafeLimit} poolSize={data?.topLimitMeta?.[0]?.custPoolSize} />}
           categoryLabel={filters.customer === 'All' ? 'Customer' : 'Product'}
+          dateLabel={dateFilterLabel(dateFilter)}
         >
                    <div style={{ textAlign: 'center', fontSize: '0.9rem', color: '#9a3412', fontWeight: '700', marginBottom: '8px' }}>
             Total: ${formatYAxis(sumPieValues(data.topCustomers))}
@@ -1071,8 +1244,10 @@ function BacklogDashboard() {
                 <ChartCardWrapper 
           title={`Top ${plantTopLimit} ${filters.plant === 'All' ? 'Plants' : 'Shipping Countries'} by ${plantTopDirection === 'worst' ? 'Low' : 'High'} Value`}
           data={data.topPlants}
-          headerExtra={<TopWorstControls direction={plantTopDirection} onDirectionChange={setPlantTopDirection} limit={plantTopLimit} onLimitChange={setPlantTopLimit} />}
+          othersRow={data.topPlantsOthers?.[0] ? { label: 'Others', value: Number(data.topPlantsOthers[0].value) || 0 } : null}
+                    headerExtra={<TopWorstControls direction={plantTopDirection} onDirectionChange={setPlantTopDirection} limit={plantTopLimit} onLimitChange={setPlantTopLimit} maxSafeLimit={data?.topLimitMeta?.[0]?.plantMaxSafeLimit} poolSize={data?.topLimitMeta?.[0]?.plantPoolSize} />}
           categoryLabel={filters.plant === 'All' ? 'Plant' : 'Shipping Country'}
+          dateLabel={dateFilterLabel(dateFilter)}
         >
                     <div style={{ textAlign: 'center', fontSize: '0.9rem', color: '#9a3412', fontWeight: '700', marginBottom: '8px' }}>
             Total: ${formatYAxis(sumPieValues(data.topPlants))}
@@ -1277,9 +1452,28 @@ export default function App() {
         </div>
       </header>
       <main style={activeTab === 'copilot' ? styles.mainContentChat : styles.mainContent}>
-        {activeTab === 'inventory' && <InventoryDashboard />}
-        {activeTab === 'backlog' && <BacklogDashboard />}
-        {activeTab === 'copilot' && <AICopilot />}
+        {/* All three stay mounted permanently instead of being conditionally
+            rendered -- conditional rendering (the old `{activeTab === 'x' &&
+            <X />}` pattern) unmounts whichever dashboard isn't active, and
+            React throws away ALL of a component's internal state (every
+            filter, the date dropdown, everything) the instant it unmounts.
+            Coming back to that tab then mounted a brand-new instance from
+            scratch, resetting everything. Each one is now wrapped in a div
+            using `display: contents` when active (the wrapper itself takes
+            no part in layout, so AICopilot's flex-based chat layout inside
+            `mainContentChat` still works exactly as if it were main's direct
+            child) or `display: none` when inactive (hidden from view AND
+            layout, but still fully mounted underneath) -- so its state just
+            sits there intact, waiting, until you switch back to it. */}
+        <div style={{ display: activeTab === 'inventory' ? 'contents' : 'none' }}>
+          <InventoryDashboard />
+        </div>
+        <div style={{ display: activeTab === 'backlog' ? 'contents' : 'none' }}>
+          <BacklogDashboard />
+        </div>
+        <div style={{ display: activeTab === 'copilot' ? 'contents' : 'none' }}>
+          <AICopilot />
+        </div>
       </main>
     </div>
   );
@@ -1327,6 +1521,7 @@ const styles = {
   chartCard: { backgroundColor: '#ffffff', borderRadius: '12px', padding: '24px', boxShadow: '0 2px 8px rgba(0,0,0,0.06)', border: '1px solid #fed7aa', display: 'flex', flexDirection: 'column', alignItems: 'center', position: 'relative' },
   chartHeader: { display: 'flex', justifyContent: 'space-between', alignItems: 'center', width: '100%', marginBottom: '20px' },
   chartTitle: { margin: 0, fontSize: '1.1rem', fontWeight: '600', color: '#9a3412' },
+  chartDateBadge: { fontSize: '0.85rem', color: '#c2410c', fontWeight: '800', marginTop: '2px' },
   iconToggleBtn: { backgroundColor: '#fff7ed', border: '1px solid #fed7aa', color: '#ea580c', padding: '6px', borderRadius: '6px', cursor: 'pointer', display: 'flex', alignItems: 'center', justifyContent: 'center' },
   
   tableContainer: { width: '100%', height: '360px', overflowY: 'auto' },
