@@ -14,8 +14,20 @@ import java.util.Map;
 @Service
 public class GeminiSummarizerService {
 
-    @Value("${gemini.api.key}")
+    // Reusing the SAME Groq account key already used for the Qwen query-gen
+    // model -- a Groq API key is account-level, not model-specific, so one
+    // key can call any model on their platform (Qwen, Llama, etc.). This is
+    // the same property name your Qwen service already reads -- confirm the
+    // exact property key matches what's in application.properties.
+    @Value("${groq.api.key}")
     private String apiKey;
+
+    private static final String GROQ_MODEL = "openai/gpt-oss-120b";
+    // ^ Verify this exact model string against Groq's current model list
+    // (console.groq.com/docs/models) before deploying -- Groq periodically
+    // renames/deprecates model identifiers (e.g. older 3.1-70b names were
+    // retired), and an outdated string here fails at request time, not
+    // compile time.
 
     private final RestClient restClient;
     private final ObjectMapper objectMapper = new ObjectMapper();
@@ -23,12 +35,10 @@ public class GeminiSummarizerService {
     public GeminiSummarizerService() {
         SimpleClientHttpRequestFactory factory = new SimpleClientHttpRequestFactory();
         factory.setConnectTimeout(30000);
-        // Was 30000. Bumped since the confirmed failure mode is a genuine
-        // "Read timed out" -- the connection succeeds, Gemini just takes
-        // longer than 30s to respond sometimes (likely free-tier queuing
-        // priority, not anything wrong with the request itself). This alone
-        // won't guarantee success, just gives a borderline-slow response
-        // more room before giving up.
+        // Kept the same 40s read timeout reasoning as before -- Groq is
+        // generally much faster than Gemini's free tier, but keeping this
+        // generous is harmless and avoids reintroducing the exact "Read
+        // timed out" failure mode this was originally bumped to fix.
         factory.setReadTimeout(40000);
 
         this.restClient = RestClient.builder()
@@ -41,49 +51,57 @@ public class GeminiSummarizerService {
             return Map.of("summary", "No data was found for this query.", "chartType", "NONE");
         }
 
-        String url = "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.6-flash:generateContent?key=" + apiKey;
+        // Groq's OpenAI-compatible endpoint -- auth is a Bearer header, NOT
+        // a ?key= query param like Gemini used.
+        String url = "https://api.groq.com/openai/v1/chat/completions";
 
         String prompt = """
-            You are an expert business supply chain assistant.
-            A user asked a database question, and the database returned the following JSON result.
-            
-            User Question: "%s"
-            Database Result: %s
-            
-            Task:
-            1. Summarize the answer clearly and concisely in natural language without inventing data.
-            2. Decide which Recharts graph format is best suited to display this data:
-               - "BAR": for categorical rankings, entity comparisons, or aging buckets.
-               - "LINE": for time-series / monthly trends over multiple dates.
-               - "PIE": for part-to-whole distributions (5 or fewer categories).
-               - "NONE": for single scalar values, pure text answers, or if data is empty.
-            
-            Return ONLY a raw JSON object with this exact structure (no markdown, no backticks):
-            {"summary": "your text summary here", "chartType": "BAR" | "LINE" | "PIE" | "NONE"}
-            """.formatted(userQuestion, dbJsonResult);
+                You are an expert business supply chain assistant.
+                A user asked a database question, and the database returned the following JSON result.
+                
+                User Question: "%s"
+                Database Result: %s
+                
+                                Task:
+                                1. Summarize the answer clearly and concisely in natural language without inventing data.
+                                   FORMAT RULE: if the Database Result contains MULTIPLE ranked or listed items (e.g. a
+                                   "top N" / "highest" / "lowest" question, or any result with several rows each having
+                                    a name and a value), format the summary as a NUMBERED LIST -- one item per line, in
+                                    the form "1. <name>: <value>", separated by real newline characters (\\\\n) inside the
+                                    JSON string. Do NOT merge them into one run-on sentence.
+                                    If the Database Result is a SINGLE scalar value (one total, one count, one answer),
+                                    keep it as ONE concise sentence -- do not force a list for a single value.
+                                2. Decide which Recharts graph format is best suited to display this data:
+                   - "BAR": for categorical rankings, entity comparisons, or aging buckets.
+                   - "LINE": for time-series / monthly trends over multiple dates.
+                   - "PIE": for part-to-whole distributions (5 or fewer categories).
+                   - "NONE": for single scalar values, pure text answers, or if data is empty.
+                
+                Return ONLY a raw JSON object with this exact structure (no markdown, no backticks):
+                {"summary": "your text summary here", "chartType": "BAR" | "LINE" | "PIE" | "NONE"}
+                """.formatted(userQuestion, dbJsonResult);
 
         Map<String, Object> requestBody = Map.of(
-                "contents", List.of(
-                        Map.of("parts", List.of(Map.of("text", prompt)))
-                )
+                "model", GROQ_MODEL,
+                "messages", List.of(
+                        Map.of("role", "user", "content", prompt)
+                ),
+                // Groq supports forcing valid JSON output on compatible models --
+                // reduces (but per the markdown-stripping kept below, doesn't
+                // 100% eliminate) the chance of a stray ```json wrapper.
+                "response_format", Map.of("type", "json_object")
         );
 
-        // Retries ONLY on a network/timeout exception (the confirmed failure
-        // mode -- "Read timed out"), up to 2 attempts total with a short
-        // pause between. Deliberately does NOT retry a non-2xx status or a
-        // 2xx-with-no-candidates response -- those are rate-limit/quota/
-        // safety-block cases that an instant identical retry is very
-        // unlikely to fix, so retrying them would just spend another
-        // request for no real benefit. This targets the specific problem
-        // that's actually been observed, not every possible failure mode.
+        // Same retry discipline as before: ONLY retry on a network/timeout
+        // exception, never on a non-2xx status or an empty response -- those
+        // are rate-limit/quota/content-filter cases an instant retry won't fix.
         int maxAttempts = 2;
         for (int attempt = 1; attempt <= maxAttempts; attempt++) {
             try {
-                // The ultimate bypass: .exchange() ignores all Spring Boot content-type checks
-                // and forcefully reads the raw data stream directly from the connection.
                 org.springframework.http.HttpStatusCode[] statusHolder = new org.springframework.http.HttpStatusCode[1];
                 String rawJsonResponse = restClient.post()
                         .uri(url)
+                        .header("Authorization", "Bearer " + apiKey)
                         .contentType(MediaType.APPLICATION_JSON)
                         .accept(MediaType.APPLICATION_JSON)
                         .body(requestBody)
@@ -92,31 +110,28 @@ public class GeminiSummarizerService {
                             return new String(response.getBody().readAllBytes(), java.nio.charset.StandardCharsets.UTF_8);
                         });
 
-                // Was previously unchecked -- rate-limit/quota/safety-block responses come
-                // back with a different JSON shape than success (no "candidates" key at
-                // all), so the old code silently fell through to the generic fallback with
-                // NOTHING printed anywhere. This is exactly what happened on a real run:
-                // fast response, no timeout, no error line -- because there was nothing to
-                // catch, just a shape mismatch nobody was checking for. Logging the raw
-                // body on any non-2xx status (or a missing candidates list) means the next
-                // silent failure actually shows the real reason (quota exceeded, blocked
-                // content, invalid key, etc.) instead of vanishing without a trace.
+                // Same reasoning as before: log the raw body on any non-2xx
+                // status instead of silently falling through, so a real
+                // failure (bad key, rate limit, invalid model name) is
+                // actually visible in the logs.
                 if (!statusHolder[0].is2xxSuccessful()) {
-                    System.err.println("Gemini API returned HTTP " + statusHolder[0] + ": " + rawJsonResponse);
+                    System.err.println("Groq API returned HTTP " + statusHolder[0] + ": " + rawJsonResponse);
                     return Map.of("summary", "Query executed successfully.", "chartType", "NONE");
                 }
 
                 Map<?, ?> response = objectMapper.readValue(rawJsonResponse, Map.class);
 
-                List<?> candidates = (List<?>) response.get("candidates");
-                if (candidates != null && !candidates.isEmpty()) {
-                    Map<?, ?> firstCandidate = (Map<?, ?>) candidates.get(0);
-                    Map<?, ?> content = (Map<?, ?>) firstCandidate.get("content");
-                    List<?> parts = (List<?>) content.get("parts");
-                    Map<?, ?> firstPart = (Map<?, ?>) parts.get(0);
-                    String rawText = ((String) firstPart.get("text")).trim();
+                // Groq/OpenAI shape: response.choices[0].message.content
+                // (different from Gemini's candidates[0].content.parts[0].text)
+                List<?> choices = (List<?>) response.get("choices");
+                if (choices != null && !choices.isEmpty()) {
+                    Map<?, ?> firstChoice = (Map<?, ?>) choices.get(0);
+                    Map<?, ?> message = (Map<?, ?>) firstChoice.get("message");
+                    String rawText = ((String) message.get("content")).trim();
 
-                    // Clean potential markdown wrap
+                    // Kept as a safety net even with response_format set --
+                    // cheap insurance against an occasional markdown-wrapped
+                    // reply slipping through.
                     rawText = rawText.replaceAll("```json", "").replaceAll("```", "").trim();
 
                     JsonNode rootNode = objectMapper.readTree(rawText);
@@ -125,14 +140,13 @@ public class GeminiSummarizerService {
 
                     return Map.of("summary", summary, "chartType", chartType);
                 } else {
-                    // 2xx status but no candidates -- typically a safety block
-                    // (promptFeedback.blockReason) rather than a hard error. Log the raw
-                    // body so this is diagnosable instead of silent too.
-                    System.err.println("Gemini returned no candidates (200 OK): " + rawJsonResponse);
+                    // 2xx but no choices -- typically a content filter or
+                    // malformed request rather than a hard error.
+                    System.err.println("Groq returned no choices (200 OK): " + rawJsonResponse);
                     return Map.of("summary", "Query executed successfully.", "chartType", "NONE");
                 }
             } catch (Exception e) {
-                System.err.println("Gemini Parsing Error (attempt " + attempt + "/" + maxAttempts + "): " + e.getMessage());
+                System.err.println("Groq Parsing Error (attempt " + attempt + "/" + maxAttempts + "): " + e.getMessage());
                 if (attempt < maxAttempts) {
                     try {
                         Thread.sleep(1000);
@@ -140,7 +154,6 @@ public class GeminiSummarizerService {
                         Thread.currentThread().interrupt();
                         break;
                     }
-                    // loop again for the retry
                 }
             }
         }

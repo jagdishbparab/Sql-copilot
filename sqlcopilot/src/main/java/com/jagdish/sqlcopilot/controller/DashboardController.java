@@ -46,8 +46,12 @@ public class DashboardController {
             @RequestParam(name = "materialType", defaultValue = "All") String materialType,
             @RequestParam(name = "materialName", defaultValue = "All") String materialName,
             @RequestParam(name = "topDirection", defaultValue = "top") String topDirection,
-            @RequestParam(name = "topLimit", defaultValue = "5") int topLimit) {
-        return ResponseEntity.ok(dashboardService.getInventoryData(region, plantCountry, plant, materialType, materialName, topDirection, topLimit));
+            @RequestParam(name = "topLimit", defaultValue = "5") int topLimit,
+            @RequestParam(name = "dateType", required = false) String dateType,
+            @RequestParam(name = "dateYear", required = false) String dateYear,
+            @RequestParam(name = "dateQuarter", required = false) String dateQuarter,
+            @RequestParam(name = "dateMonth", required = false) String dateMonth) {
+        return ResponseEntity.ok(dashboardService.getInventoryData(region, plantCountry, plant, materialType, materialName, topDirection, topLimit, dateType, dateYear, dateQuarter, dateMonth));
     }
 
     @GetMapping("/backlog")
@@ -60,7 +64,11 @@ public class DashboardController {
             @RequestParam(name = "custTopDirection", defaultValue = "top") String custTopDirection,
             @RequestParam(name = "custTopLimit", defaultValue = "5") int custTopLimit,
             @RequestParam(name = "plantTopDirection", defaultValue = "top") String plantTopDirection,
-            @RequestParam(name = "plantTopLimit", defaultValue = "5") int plantTopLimit) {
-        return ResponseEntity.ok(dashboardService.getBacklogData(shippingRegion, plant, customer, product, shippingCountry, custTopDirection, custTopLimit, plantTopDirection, plantTopLimit));
+            @RequestParam(name = "plantTopLimit", defaultValue = "5") int plantTopLimit,
+            @RequestParam(name = "dateType", required = false) String dateType,
+            @RequestParam(name = "dateYear", required = false) String dateYear,
+            @RequestParam(name = "dateQuarter", required = false) String dateQuarter,
+            @RequestParam(name = "dateMonth", required = false) String dateMonth) {
+        return ResponseEntity.ok(dashboardService.getBacklogData(shippingRegion, plant, customer, product, shippingCountry, custTopDirection, custTopLimit, plantTopDirection, plantTopLimit, dateType, dateYear, dateQuarter, dateMonth));
     }
 }

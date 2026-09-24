@@ -6,7 +6,10 @@ import org.springframework.stereotype.Service;
 
 import java.sql.Array;
 import java.sql.SQLException;
+import java.time.LocalDate;
+import java.time.YearMonth;
 import java.util.*;
+import java.util.concurrent.CompletableFuture;
 
 @Service
 public class DashboardService {
@@ -39,6 +42,98 @@ public class DashboardService {
             if (metric.equals(r.get("metric"))) {
                 Map<String, Object> clean = new HashMap<>();
                 clean.put("label", r.get("label"));
+                clean.put("value", r.get("value"));
+                out.add(clean);
+            }
+        }
+        return out;
+    }
+    private static final Map<String, Integer> MONTH_NUM = Map.ofEntries(
+            Map.entry("Jan", 1), Map.entry("Feb", 2), Map.entry("Mar", 3), Map.entry("Apr", 4),
+            Map.entry("May", 5), Map.entry("Jun", 6), Map.entry("Jul", 7), Map.entry("Aug", 8),
+            Map.entry("Sep", 9), Map.entry("Oct", 10), Map.entry("Nov", 11), Map.entry("Dec", 12)
+    );
+    private static final Map<String, Integer> QUARTER_END_MONTH = Map.of("Q1", 3, "Q2", 6, "Q3", 9, "Q4", 12);
+
+    // Resolves the frontend's {type, year, quarter, month} date filter into a
+    // single "as of" cutoff date. 'all' (or nothing selected) means "as of
+    // today", matching current behavior exactly. A period that hasn't fully
+    // elapsed yet is capped at today rather than allowed to run into the
+    // future.
+    private LocalDate resolveAsOfDate(String dateType, String dateYear, String dateQuarter, String dateMonth) {
+        LocalDate today = LocalDate.now();
+        if (dateType == null || "all".equalsIgnoreCase(dateType) || dateYear == null) return today;
+        int year;
+        try { year = Integer.parseInt(dateYear); } catch (NumberFormatException e) { return today; }
+        LocalDate end;
+        if ("year".equalsIgnoreCase(dateType)) {
+            end = LocalDate.of(year, 12, 31);
+        } else if ("quarter".equalsIgnoreCase(dateType) && dateQuarter != null) {
+            end = YearMonth.of(year, QUARTER_END_MONTH.getOrDefault(dateQuarter, 12)).atEndOfMonth();
+        } else if ("month".equalsIgnoreCase(dateType) && dateMonth != null) {
+            end = YearMonth.of(year, MONTH_NUM.getOrDefault(dateMonth, 12)).atEndOfMonth();
+        } else {
+            return today;
+        }
+        return end.isAfter(today) ? today : end;
+    }
+
+    private static final Map<String, Integer> QUARTER_START_MONTH = Map.of("Q1", 1, "Q2", 4, "Q3", 7, "Q4", 10);
+
+    // BACKLOG ONLY: unlike Inventory's "snapshot as of a date" model, each
+    // Backlog order carries its own shipping_date, so a period selection here
+    // means "only orders shipping in this window" -- a plain date-range
+    // filter, not an as-of cutoff. 'pastDue' is open-ended: every already-
+    // overdue order, regardless of which month it was due in. Orders with no
+    // shipping_date yet (Pending Due) are deliberately EXEMPT from period
+    // filtering (rolling/year/quarter/month) -- a pending order doesn't
+    // belong to any period, so no period selection should make it vanish
+    // from Aging/KPIs/Top-N. 'pastDue' stays strict: picking it specifically
+    // means "only overdue," so pending correctly stays excluded there.
+    // Returns "" for 'all'/null, so every chart's WHERE clause is exactly
+    // what it was before this feature existed when nothing period-specific
+    // is picked.
+    private String buildBacklogDateClause(String dateType, String dateYear, String dateQuarter, String dateMonth, MapSqlParameterSource params) {
+        if (dateType == null || "all".equalsIgnoreCase(dateType)) return "";
+        if ("pastDue".equalsIgnoreCase(dateType)) {
+            return " AND shipping_date < CURRENT_DATE";
+        }
+        LocalDate periodStart;
+        LocalDate periodEndExclusive;
+        LocalDate today = LocalDate.now();
+        if ("rolling".equalsIgnoreCase(dateType)) {
+            periodStart = today.withDayOfMonth(1);
+            periodEndExclusive = periodStart.plusMonths(12);
+        } else if ("year".equalsIgnoreCase(dateType) && dateYear != null) {
+            int year = Integer.parseInt(dateYear);
+            periodStart = LocalDate.of(year, 1, 1);
+            periodEndExclusive = periodStart.plusYears(1);
+        } else if ("quarter".equalsIgnoreCase(dateType) && dateYear != null && dateQuarter != null) {
+            int year = Integer.parseInt(dateYear);
+            periodStart = LocalDate.of(year, QUARTER_START_MONTH.getOrDefault(dateQuarter, 1), 1);
+            periodEndExclusive = periodStart.plusMonths(3);
+        } else if ("month".equalsIgnoreCase(dateType) && dateYear != null && dateMonth != null) {
+            int year = Integer.parseInt(dateYear);
+            periodStart = LocalDate.of(year, MONTH_NUM.getOrDefault(dateMonth, 1), 1);
+            periodEndExclusive = periodStart.plusMonths(1);
+        } else {
+            return "";
+        }
+        params.addValue("periodStart", java.sql.Date.valueOf(periodStart));
+        params.addValue("periodEndExclusive", java.sql.Date.valueOf(periodEndExclusive));
+        return " AND (shipping_date IS NULL OR (shipping_date >= :periodStart AND shipping_date < :periodEndExclusive))";
+    }
+
+    // Like filterByMetric, but also carries the per-row material_type ("type")
+    // column through -- used by the metrics that now need a material-type
+    // breakdown instead of a single value (aging, topMoneyByType).
+    private List<Map<String, Object>> filterByMetricWithType(List<Map<String, Object>> rows, String metric) {
+        List<Map<String, Object>> out = new ArrayList<>();
+        for (Map<String, Object> r : rows) {
+            if (metric.equals(r.get("metric"))) {
+                Map<String, Object> clean = new HashMap<>();
+                clean.put("label", r.get("label"));
+                clean.put("type", r.get("type"));
                 clean.put("value", r.get("value"));
                 out.add(clean);
             }
@@ -112,7 +207,8 @@ public class DashboardService {
         return result;
     }
 
-    public Map<String, List<Map<String, Object>>> getInventoryData(String region, String plantCountry, String plant, String materialType, String materialName, String topDirection, int topLimit) {
+    public Map<String, List<Map<String, Object>>> getInventoryData(String region, String plantCountry, String plant, String materialType, String materialName, String topDirection, int topLimit,
+                                                                   String dateType, String dateYear, String dateQuarter, String dateMonth) {
         Map<String, List<Map<String, Object>>> data = new HashMap<>();
         List<String> conditions = new ArrayList<>();
         MapSqlParameterSource params = new MapSqlParameterSource();
@@ -126,56 +222,113 @@ public class DashboardService {
         String whereClause = conditions.isEmpty() ? "" : " WHERE " + String.join(" AND ", conditions);
         String andClause = conditions.isEmpty() ? "" : " AND " + String.join(" AND ", conditions);
 
-        // current_stock = one row per plant+material: its latest count that is NOT
-        // dated in the future. Inventory is a physical snapshot -- it cannot exist
-        // ahead of today the way backlog legitimately can (per your temporal rule).
-        // KPI, Aging, and value-by-material-type all read from this, never from the
-        // raw view, or old/superseded counts get summed on top of current ones.
+        // DATE SCOPE FIX: the Date dropdown used to only slice the monthly
+        // charts, client-side. asOfDate now bounds every KPI/Aging/Top-N/
+        // byMaterialType query too, so "current stock" means "as of the
+        // selected period" instead of always "as of today" -- same
+        // carry-forward semantics the monthly chart already used.
+        LocalDate asOfDate = resolveAsOfDate(dateType, dateYear, dateQuarter, dateMonth);
+        params.addValue("asOfDate", java.sql.Date.valueOf(asOfDate));
+
+        String topGroupCol = "All".equalsIgnoreCase(plant) ? "plant_name" : "material_name";
+
+        // PERF: pool-size counts (needed BEFORE the chart query, to compute
+        // safeTopLimit) no longer run the expensive current_stock window
+        // function at all -- distinct material/plant NAMES are identical
+        // whether you dedupe to "latest per pair" first or not.
+        String poolSql = "SELECT COUNT(DISTINCT material_name) AS unique_materials, " +
+                "COUNT(DISTINCT plant_name) AS unique_plants " +
+                "FROM vw_inventory_dashboard WHERE days_in_inventory >= 0 AND last_updated <= :asOfDate" + andClause;
+        Map<String, Object> poolRow = namedJdbcTemplate.queryForMap(poolSql, params);
+
+        // SAFE-N GUARD: prevents "Top N High" and "Top N Low" from silently
+        // sharing items when the distinct pool for topGroupCol is small.
+        long poolSize = "plant_name".equals(topGroupCol)
+                ? ((Number) poolRow.getOrDefault("unique_plants", 0)).longValue()
+                : ((Number) poolRow.getOrDefault("unique_materials", 0)).longValue();
+        // SAFE-N GUARD: guarantees zero overlap between the High list and
+        // the Low list, for any N up to this cap, no matter which direction
+        // is currently selected. floor(poolSize / 2) is the mathematical
+        // ceiling for that guarantee -- see the explanation given to the
+        // user for why this can't be pushed higher without allowing shared
+        // items.
+        int maxSafeLimit = (int) Math.max(1, poolSize / 2);
+
+        String topSortDir = "worst".equalsIgnoreCase(topDirection) ? "ASC" : "DESC";
+        int safeTopLimit = Math.max(1, Math.min(Math.min(20, maxSafeLimit), topLimit));
+        params.addValue("topLimit", safeTopLimit);
+
+        // current_stock = one row per plant+material: its latest count as of
+        // asOfDate (never dated in the future). top_labels is a second CTE:
+        // the Top-N label set, computed once so the plain topMoney total and
+        // the new topMoneyByType breakdown can never disagree on which N
+        // labels they're each summarizing.
         final String CURRENT_STOCK_CTE =
                 "WITH current_stock AS (" +
                         "  SELECT *, ROW_NUMBER() OVER (PARTITION BY plant_name, material_name ORDER BY last_updated DESC) AS rn " +
                         "  FROM vw_inventory_dashboard " +
-                        "  WHERE days_in_inventory >= 0" + andClause +
+                        "  WHERE days_in_inventory >= 0 AND last_updated <= :asOfDate" + andClause +
+                        "), " +
+                        "top_labels AS (" +
+                        "  SELECT " + topGroupCol + " AS label FROM current_stock WHERE rn = 1 GROUP BY " + topGroupCol + " ORDER BY SUM(total_amount_usd) " + topSortDir + " LIMIT :topLimit" +
                         ") ";
 
-        // PERF: 1 round trip for both KPIs (was a "Total Units" KPI summed raw
-        // history -- removed per Objective 1, replaced with a real current-stock metric).
-        String kpiSql = CURRENT_STOCK_CTE +
-                "SELECT SUM(total_amount_usd) AS total_usd, COUNT(DISTINCT material_name) AS unique_materials " +
-                "FROM current_stock WHERE rn = 1";
-        data.put("kpis", namedJdbcTemplate.queryForList(kpiSql, params));
-
-        // PERF: 1 round trip for Aging + Top 5 + Value-by-Material-Type (was 3
-        // separate queries, each recomputing current_stock's window function from
-        // scratch). "Chart 4" is now grouped by material_type (RM/WIP/FG) instead
-        // of a Top-5-by-Quantity pie -- this is the fix from the very first
-        // conversation: RM, WIP, and FG were never addable into one pie slice.
-        // Top/Worst toggle + adjustable count (3-20, default 5 descending --
-        // identical to the old hardcoded "Top 5" when nothing's been touched).
-        // sortDir is whitelisted to exactly ASC/DESC before ever touching the
-        // SQL string, same discipline as the Copilot's read-only SQL guard --
-        // never interpolate raw input into a query, even internal input.
-        String topSortDir = "worst".equalsIgnoreCase(topDirection) ? "ASC" : "DESC";
-        int safeTopLimit = Math.max(1, Math.min(20, topLimit));
-        params.addValue("topLimit", safeTopLimit);
-
-        String topGroupCol = "All".equalsIgnoreCase(plant) ? "plant_name" : "material_name";
+        // PERF: the expensive current_stock window function now runs EXACTLY
+        // ONCE per request. Every branch carries a 4th "type" column (NULL
+        // where there's no material-type breakdown) so aging + topMoneyByType
+        // can ride along in the same UNION ALL as everything else.
         String chartSql = CURRENT_STOCK_CTE +
-                "SELECT 'aging' AS metric, label, value FROM (" +
-                "  SELECT CASE WHEN days_since_origin <= 30 THEN '0-30 Days' WHEN days_since_origin <= 60 THEN '31-60 Days' WHEN days_since_origin <= 90 THEN '61-90 Days' ELSE '90+ Days' END AS label, SUM(total_amount_usd) AS value " +
-                "  FROM current_stock WHERE rn = 1 GROUP BY label" +
+                "SELECT 'kpi' AS metric, 'total_usd' AS label, CAST(NULL AS text) AS type, SUM(total_amount_usd) AS value FROM current_stock WHERE rn = 1 " +
+                "UNION ALL " +
+                "SELECT 'aging' AS metric, label, material_type AS type, value FROM (" +
+                // FIX: days_since_origin (from vw_inventory_dashboard) is
+                // baked in against the REAL today's date, not whatever
+                // asOfDate the person picked -- so it silently dumped
+                // everything into "90+ Days" for any past date selection.
+                // Computed fresh here as (asOfDate - stock_origin_date)
+                // instead, so aging is always measured relative to the
+                // selected date, matching what current_stock's own snapshot
+                // already represents.
+                "  SELECT CASE WHEN (:asOfDate - stock_origin_date) <= 30 THEN '0-30 Days' WHEN (:asOfDate - stock_origin_date) <= 60 THEN '31-60 Days' WHEN (:asOfDate - stock_origin_date) <= 90 THEN '61-90 Days' ELSE '90+ Days' END AS label, material_type, SUM(total_amount_usd) AS value " +
+                "  FROM current_stock WHERE rn = 1 GROUP BY label, material_type" +
                 ") a " +
                 "UNION ALL " +
-                "SELECT 'topMoney', label, value FROM (" +
+                "SELECT 'topMoney', label, CAST(NULL AS text) AS type, value FROM (" +
                 "  SELECT " + topGroupCol + " AS label, SUM(total_amount_usd) AS value FROM current_stock WHERE rn = 1 GROUP BY " + topGroupCol + " ORDER BY value " + topSortDir + " LIMIT :topLimit" +
                 ") b " +
                 "UNION ALL " +
-                "SELECT 'byMaterialType', material_type, SUM(total_amount_usd) FROM current_stock WHERE rn = 1 GROUP BY material_type";
+                "SELECT 'topMoneyByType' AS metric, cs." + topGroupCol + " AS label, cs.material_type AS type, SUM(cs.total_amount_usd) AS value " +
+                "FROM current_stock cs JOIN top_labels tl ON cs." + topGroupCol + " = tl.label " +
+                "WHERE cs.rn = 1 GROUP BY cs." + topGroupCol + ", cs.material_type " +
+                "UNION ALL " +
+                // TABLE VIEW "Others" row: everything OUTSIDE the Top-N, split by
+                // material_type so the stacked table can show it per column.
+                // NOT EXISTS against top_labels guarantees it is the exact
+                // complement of topMoneyByType above.
+                "SELECT 'topMoneyOthersByType' AS metric, 'Others' AS label, cs.material_type AS type, SUM(cs.total_amount_usd) AS value " +
+                "FROM current_stock cs " +
+                "WHERE cs.rn = 1 AND NOT EXISTS (SELECT 1 FROM top_labels tl WHERE tl.label = cs." + topGroupCol + ") " +
+                "GROUP BY cs.material_type " +
+                "UNION ALL " +
+                "SELECT 'byMaterialType', material_type, CAST(NULL AS text) AS type, SUM(total_amount_usd) FROM current_stock WHERE rn = 1 GROUP BY material_type";
         List<Map<String, Object>> chartRows = namedJdbcTemplate.queryForList(chartSql, params);
-        data.put("agingInventory", filterByMetric(chartRows, "aging"));
-        data.put("topMoney", filterByMetric(chartRows, "topMoney"));
-        data.put("byMaterialType", filterByMetric(chartRows, "byMaterialType"));
 
+        double totalUsd = filterByMetric(chartRows, "kpi").stream()
+                .findFirst().map(r -> ((Number) r.get("value")).doubleValue()).orElse(0.0);
+        data.put("kpis", List.of(Map.of(
+                "total_usd", totalUsd,
+                "unique_materials", poolRow.get("unique_materials"),
+                "unique_plants", poolRow.get("unique_plants")
+        )));
+        data.put("agingInventory", filterByMetricWithType(chartRows, "aging"));
+        data.put("topMoney", filterByMetric(chartRows, "topMoney"));
+        data.put("topMoneyByType", filterByMetricWithType(chartRows, "topMoneyByType"));
+        data.put("topMoneyOthersByType", filterByMetricWithType(chartRows, "topMoneyOthersByType"));
+        data.put("byMaterialType", filterByMetric(chartRows, "byMaterialType"));
+        data.put("topLimitMeta", List.of(Map.of(
+                "requested", topLimit, "resolved", safeTopLimit,
+                "poolSize", poolSize, "maxSafeLimit", Math.min(20, maxSafeLimit)
+        )));
         // 1 round trip: running month-end balance. Carry the last known count
         // forward until a newer one replaces it -- this is a periodic/cycle-count
         // table, so "value this month" is a balance, not a sum of whatever got
@@ -230,7 +383,8 @@ public class DashboardService {
                         "FROM expanded " +
                         "WHERE month_start <= date_trunc('month', CURRENT_DATE) " +
                         "GROUP BY month_start ORDER BY month_start";
-        data.put("monthlyValuation", namedJdbcTemplate.queryForList(monthlySql, params));
+        CompletableFuture<List<Map<String, Object>>> monthlyValuationFuture =
+                CompletableFuture.supplyAsync(() -> namedJdbcTemplate.queryForList(monthlySql, params));
         // NEW: same rolling-balance-per-month logic as monthlyValuation above,
         // but broken out per material_type (RM/WIP/FG) instead of one combined
         // total -- feeds the new stacked "Monthly Valuation by Material Type"
@@ -263,7 +417,15 @@ public class DashboardService {
                         "FROM expanded " +
                         "WHERE month_start <= date_trunc('month', CURRENT_DATE) " +
                         "GROUP BY month_start, material_type ORDER BY month_start";
-        data.put("monthlyByMaterialType", namedJdbcTemplate.queryForList(monthlyByTypeSql, params));
+        CompletableFuture<List<Map<String, Object>>> monthlyByTypeFuture =
+                CompletableFuture.supplyAsync(() -> namedJdbcTemplate.queryForList(monthlyByTypeSql, params));
+
+        // Both independent queries now run concurrently instead of one after
+        // the other -- .join() waits for each to finish (throws if either
+        // query itself failed, same as before, just no longer sequential).
+        data.put("monthlyValuation", monthlyValuationFuture.join());
+        data.put("monthlyByMaterialType", monthlyByTypeFuture.join());
+
 
         return data;
     }
@@ -330,7 +492,8 @@ public class DashboardService {
         return result;
     }
 
-    public Map<String, List<Map<String, Object>>> getBacklogData(String shippingRegion, String plant, String customer, String product, String shippingCountry, String custTopDirection, int custTopLimit, String plantTopDirection, int plantTopLimit) {
+    public Map<String, List<Map<String, Object>>> getBacklogData(String shippingRegion, String plant, String customer, String product, String shippingCountry, String custTopDirection, int custTopLimit, String plantTopDirection, int plantTopLimit,
+                                                                 String dateType, String dateYear, String dateQuarter, String dateMonth) {
         Map<String, List<Map<String, Object>>> data = new HashMap<>();
         List<String> conditions = new ArrayList<>();
         MapSqlParameterSource params = new MapSqlParameterSource();
@@ -343,57 +506,81 @@ public class DashboardService {
 
         String whereClause = conditions.isEmpty() ? "" : " WHERE " + String.join(" AND ", conditions);
 
-        // Replaces the old "Total Open Backlog / Open Orders" pair. Same
-        // shipping_date < CURRENT_DATE split already validated earlier this
-        // conversation (confirmed 66% of backlog is past its planned ship
-        // date) -- these two numbers together still reconstruct the old total
-        // (past_due_usd + future_due_usd = what total_usd used to be), just
-        // split into the more actionable "how much is overdue vs on track"
-        // view. Percentages are computed on the frontend from these two raw
-        // numbers, not here, so there's only one source of truth for the total.
-        data.put("kpis", namedJdbcTemplate.queryForList(
+        // DATE SCOPE FIX: dateScopedWhereClause additionally restricts to
+        // orders shipping in the selected period (see buildBacklogDateClause
+        // above). Used for KPIs/Aging/Top-N. monthlyBacklogSql below
+        // deliberately keeps using the plain whereClause -- it needs full
+        // history to populate the dropdown's own year/month options and feed
+        // the existing client-side filterBacklogMonthly slicing.
+        String dateClause = buildBacklogDateClause(dateType, dateYear, dateQuarter, dateMonth, params);
+        String dateScopedWhereClause = whereClause.isEmpty()
+                ? (dateClause.isEmpty() ? "" : " WHERE " + dateClause.substring(5))
+                : whereClause + dateClause;
+
+        // SAFE-N GUARD (Backlog has TWO independent pools: Customers/Products
+        // and Plants/Shipping Countries). This is a genuinely NEW query, not
+        // piggybacked on an existing one like Inventory's KPI call -- one
+        // extra cheap COUNT(DISTINCT...) round trip per Backlog page load.
+        String poolCountsSql =
+                "SELECT COUNT(DISTINCT customer_name) AS unique_customers, " +
+                        "COUNT(DISTINCT product_name) AS unique_products, " +
+                        "COUNT(DISTINCT plant_name) AS unique_plants, " +
+                        "COUNT(DISTINCT shipping_country) AS unique_shipping_countries " +
+                        "FROM vw_backlog_dashboard" + dateScopedWhereClause;
+
+        String kpiSql =
                 "SELECT " +
                         "SUM(CASE WHEN shipping_date IS NULL THEN total_amount_usd ELSE 0 END) AS pending_due_usd, " +
                         "SUM(CASE WHEN shipping_date < CURRENT_DATE THEN total_amount_usd ELSE 0 END) AS past_due_usd, " +
                         "SUM(CASE WHEN shipping_date >= CURRENT_DATE THEN total_amount_usd ELSE 0 END) AS future_due_usd " +
-                        "FROM vw_backlog_dashboard" + whereClause, params));
+                        "FROM vw_backlog_dashboard" + dateScopedWhereClause;
 
-        // WINDOW + FIELD CHANGE: this trend now groups by shipping_date, not
-        // customer_request. customer_request is what the customer asked for
-        // (correctly used by Aging below, which measures how long the customer
-        // has been waiting since that ask). shipping_date is when the plant has
-        // actually scheduled to send it out -- always on/after customer_request
-        // in this data -- which is the more useful read for a "Monthly Backlog
-        // Valuation" trend: it shows when this backlog $ will actually leave
-        // the door, not just when it was originally requested.
-        // Returns FULL history across every year with data -- no year-bounding
-        // here at all. The frontend's Date dropdown handles all windowing
-        // client-side: it defaults to a rolling 12-months-from-now view, and
-        // can also show any specific year/quarter/month on request. KPI/aging/
-        // top-5 above are untouched by any of this either way -- they were
-        // never bounded by year or window to begin with.
-        // NEW: excludes rows with no shipping_date at all ("Pending Due" --
-        // not yet scheduled). A NULL date can't be grouped into a month, and
-        // silently letting it fall out of TO_CHAR/DATE_TRUNC would have been
-        // an unexplained gap rather than an intentional exclusion -- this
-        // makes it explicit. Grouping/ordering/everything else here unchanged.
         String notNullShippingClause = (whereClause.isEmpty() ? " WHERE " : whereClause + " AND ") + "shipping_date IS NOT NULL";
-        data.put("monthlyBacklog", namedJdbcTemplate.queryForList(
+        String monthlyBacklogSql =
                 "SELECT TO_CHAR(shipping_date, 'Mon YYYY') AS label, SUM(total_amount_usd) AS value FROM vw_backlog_dashboard" + notNullShippingClause +
-                        " GROUP BY TO_CHAR(shipping_date, 'Mon YYYY'), DATE_TRUNC('month', shipping_date) ORDER BY DATE_TRUNC('month', shipping_date)", params));
+                        " GROUP BY TO_CHAR(shipping_date, 'Mon YYYY'), DATE_TRUNC('month', shipping_date) ORDER BY DATE_TRUNC('month', shipping_date)";
 
+        // PERF: these three queries share no dependency on each other -- fire
+        // all three concurrently instead of waiting for each to finish before
+        // starting the next. chartSql below still has to wait specifically for
+        // poolCounts (its LIMIT values come from it), so that one join() happens
+        // before chartSql is built; kpis/monthlyBacklog are joined once chartSql
+        // is already running, costing nothing extra.
+        CompletableFuture<Map<String, Object>> poolCountsFuture =
+                CompletableFuture.supplyAsync(() -> namedJdbcTemplate.queryForMap(poolCountsSql, params));
+        CompletableFuture<List<Map<String, Object>>> kpisFuture =
+                CompletableFuture.supplyAsync(() -> namedJdbcTemplate.queryForList(kpiSql, params));
+        CompletableFuture<List<Map<String, Object>>> monthlyBacklogFuture =
+                CompletableFuture.supplyAsync(() -> namedJdbcTemplate.queryForList(monthlyBacklogSql, params));
+
+        Map<String, Object> poolCounts = poolCountsFuture.join();
+        data.put("kpis", kpisFuture.join());
+        data.put("monthlyBacklog", monthlyBacklogFuture.join());
         String topCustCol = "All".equalsIgnoreCase(customer) ? "customer_name" : "product_name";
         String topPlantCol = "All".equalsIgnoreCase(plant) ? "plant_name" : "shipping_country";
+
+        // SAFE-N GUARD: same floor(pool/2) rule as Inventory, applied
+        // separately to each of Backlog's two independent rankings.
+        long custPoolSize = "customer_name".equals(topCustCol)
+                ? ((Number) poolCounts.get("unique_customers")).longValue()
+                : ((Number) poolCounts.get("unique_products")).longValue();
+        long plantPoolSize = "plant_name".equals(topPlantCol)
+                ? ((Number) poolCounts.get("unique_plants")).longValue()
+                : ((Number) poolCounts.get("unique_shipping_countries")).longValue();
+        // SAFE-N GUARD: see the comment on maxSafeLimit above -- zero
+        // overlap is the ceiling here, not "avoid exact duplicates."
+        int custMaxSafeLimit = (int) Math.max(1, custPoolSize / 2);
+        int plantMaxSafeLimit = (int) Math.max(1, plantPoolSize / 2);
 
         // Top/Worst toggle + adjustable count (3-20, default 5 descending --
         // identical to the old hardcoded "Top 5" when nothing's been touched).
         // Now applies to both topCustomers and topPlants.
         String custSortDir = "worst".equalsIgnoreCase(custTopDirection) ? "ASC" : "DESC";
-        int safeCustLimit = Math.max(1, Math.min(20, custTopLimit));
+        int safeCustLimit = Math.max(1, Math.min(Math.min(20, custMaxSafeLimit), custTopLimit));
         params.addValue("custTopLimit", safeCustLimit);
 
         String plantSortDir = "worst".equalsIgnoreCase(plantTopDirection) ? "ASC" : "DESC";
-        int safePlantLimit = Math.max(1, Math.min(20, plantTopLimit));
+        int safePlantLimit = Math.max(1, Math.min(Math.min(20, plantMaxSafeLimit), plantTopLimit));
         params.addValue("plantTopLimit", safePlantLimit);
 
         // PERF: 1 round trip for Aging + Top Customers + Top Plants (was 3).
@@ -409,11 +596,11 @@ public class DashboardService {
         String chartSql =
                 "SELECT 'aging' AS metric, label, value FROM (" +
                         "  SELECT CASE WHEN shipping_date IS NULL THEN 'Pending Due' WHEN shipping_date < CURRENT_DATE THEN 'Past Due' ELSE 'Future Due' END AS label, SUM(total_amount_usd) AS value " +
-                        "  FROM vw_backlog_dashboard" + whereClause + " GROUP BY label" +
+                        "  FROM vw_backlog_dashboard" + dateScopedWhereClause + " GROUP BY label" +
                         ") a " +
                         "UNION ALL " +
                         "SELECT 'topCustomers', label, value FROM (" +
-                        "  SELECT " + topCustCol + " AS label, SUM(total_amount_usd) AS value FROM vw_backlog_dashboard" + whereClause + " GROUP BY " + topCustCol + " ORDER BY value " + custSortDir + " LIMIT :custTopLimit" +
+                        "  SELECT " + topCustCol + " AS label, SUM(total_amount_usd) AS value FROM vw_backlog_dashboard" + dateScopedWhereClause + " GROUP BY " + topCustCol + " ORDER BY value " + custSortDir + " LIMIT :custTopLimit" +
                         ") b " +
                         "UNION ALL " +
                         // Was SUM(quantity): ranked plants by raw piece-count, which let a
@@ -424,12 +611,31 @@ public class DashboardService {
                         // SUM(total_amount_usd) for consistency with Top Customers above,
                         // and because $ is the one unit every product shares.
                         "SELECT 'topPlants', label, value FROM (" +
-                        "  SELECT " + topPlantCol + " AS label, SUM(total_amount_usd) AS value FROM vw_backlog_dashboard" + whereClause + " GROUP BY " + topPlantCol + " ORDER BY value " + plantSortDir + " LIMIT :plantTopLimit" +
-                        ") c";
+                        "  SELECT " + topPlantCol + " AS label, SUM(total_amount_usd) AS value FROM vw_backlog_dashboard" + dateScopedWhereClause + " GROUP BY " + topPlantCol + " ORDER BY value " + plantSortDir + " LIMIT :plantTopLimit" +
+                        ") c " +
+                        // TABLE VIEW "Others" rows: sum of every item ranked below the
+                        // Top-N (same ordering as the LIMIT queries above). HAVING makes
+                        // the row disappear when there is nothing left over.
+                        "UNION ALL " +
+                        "SELECT 'topCustomersOthers', 'Others', SUM(value) FROM (" +
+                        "  SELECT SUM(total_amount_usd) AS value, ROW_NUMBER() OVER (ORDER BY SUM(total_amount_usd) " + custSortDir + ") AS rn FROM vw_backlog_dashboard" + dateScopedWhereClause + " GROUP BY " + topCustCol +
+                        ") d WHERE rn > :custTopLimit HAVING COUNT(*) > 0 " +
+                        "UNION ALL " +
+                        "SELECT 'topPlantsOthers', 'Others', SUM(value) FROM (" +
+                        "  SELECT SUM(total_amount_usd) AS value, ROW_NUMBER() OVER (ORDER BY SUM(total_amount_usd) " + plantSortDir + ") AS rn FROM vw_backlog_dashboard" + dateScopedWhereClause + " GROUP BY " + topPlantCol +
+                        ") e WHERE rn > :plantTopLimit HAVING COUNT(*) > 0";
         List<Map<String, Object>> chartRows = namedJdbcTemplate.queryForList(chartSql, params);
         data.put("agingBacklog", filterByMetric(chartRows, "aging"));
         data.put("topCustomers", filterByMetric(chartRows, "topCustomers"));
         data.put("topPlants", filterByMetric(chartRows, "topPlants"));
+        data.put("topCustomersOthers", filterByMetric(chartRows, "topCustomersOthers"));
+        data.put("topPlantsOthers", filterByMetric(chartRows, "topPlantsOthers"));
+        data.put("topLimitMeta", List.of(Map.of(
+                "custRequested", custTopLimit, "custResolved", safeCustLimit,
+                "custPoolSize", custPoolSize, "custMaxSafeLimit", Math.min(20, custMaxSafeLimit),
+                "plantRequested", plantTopLimit, "plantResolved", safePlantLimit,
+                "plantPoolSize", plantPoolSize, "plantMaxSafeLimit", Math.min(20, plantMaxSafeLimit)
+        )));
 
         return data;
     }
